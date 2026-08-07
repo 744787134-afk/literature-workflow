@@ -33,6 +33,7 @@ from tenacity import retry, stop_after_attempt, wait_exponential
 from mineru_client import MinerUClient
 from llm_router import LLMRouter
 from db_schema import ensure_papers_table
+from source_importer import get_import_metadata
 from utils import init_dirs, build_note_metadata, generate_obsidian_note, export_to_excel, extract_key_sections, get_settings, calculate_pdf_hash, log_run_event, MIN_MARKDOWN_CHARS
 
 # ── 配置获取 ──────────────────────────────────────────────────────────────────
@@ -183,7 +184,8 @@ def prepare_batch() -> dict:
 
             for pdf_path in new_to_parse:
                 filename = os.path.basename(pdf_path)
-                title = os.path.splitext(filename)[0]
+                source_meta = get_import_metadata(pdf_path, os.path.dirname(settings.DB_PATH))
+                title = source_meta.get("source_title") or os.path.splitext(filename)[0]
                 doc_id = calculate_pdf_hash(pdf_path)
 
                 progress.update(task, description=f"[cyan]MinerU 解析: {filename}")
@@ -377,6 +379,59 @@ def _submit_deepseek_batch(requests: list, llm_router: LLMRouter, c, conn) -> tu
         
     except Exception as e:
         err_msg = f"DeepSeek Batch 提交失败: {str(e)}"
+
+        # 如果官方 DeepSeek 不支持 Batch（返回 404），自动退回到 SiliconFlow
+        sf_key = os.getenv("SILICONFLOW_API_KEY")
+        sf_base = os.getenv("SILICONFLOW_API_BASE")
+        if sf_key and sf_base and ("404" in str(e) or "not found" in str(e).lower()):
+            console.print("[cyan]官方 DeepSeek 不支持 Batch API，切换至 SiliconFlow 提交...[/cyan]")
+            try:
+                from openai import OpenAI as SfOpenAI
+                sf_client = SfOpenAI(api_key=sf_key, base_url=sf_base, timeout=180)
+                # SiliconFlow 上支持 Batch 的仅 Terminus；DEEPSEEK_MODEL=deepseek-chat 是官方模型名，不能直接复用
+                sf_model = "deepseek-ai/DeepSeek-V3.1-Terminus"
+                # 重写请求 body 的 model 字段为硅基流动格式
+                for req in requests:
+                    req["body"]["model"] = sf_model
+                with open(ds_file, "w", encoding="utf-8") as fh:
+                    for r in requests:
+                        fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+                @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10), reraise=True)
+                def sf_submit():
+                    with open(ds_file, "rb") as fh:
+                        file_obj = sf_client.files.create(file=fh, purpose="batch")
+                    file_id = getattr(file_obj, "id", None)
+                    if not file_id and hasattr(file_obj, "data") and isinstance(file_obj.data, dict):
+                        file_id = file_obj.data.get("id")
+                    if not file_id:
+                        raise ValueError(f"无法从 FileObject 提取 file_id: {file_obj}")
+                    return sf_client.batches.create(
+                        input_file_id=file_id, endpoint="/v1/chat/completions", completion_window="24h"
+                    )
+
+                batch_job = sf_submit()
+                batch_id = getattr(batch_job, "id", None)
+                if not batch_id and hasattr(batch_job, "data") and isinstance(batch_job.data, dict):
+                    batch_id = batch_job.data.get("id")
+                if not batch_id:
+                    raise ValueError(f"无法从 Batch 提取 batch_id: {batch_job}")
+                console.print(f"[bold green]SiliconFlow Batch 提交成功！ID: {batch_id}")
+
+                for req in requests:
+                    c.execute(
+                        "UPDATE papers SET status=?, batch_provider='siliconflow', batch_job_id=?, error_message=NULL WHERE id=?",
+                        (STATUS_SUBMITTED, batch_id, req["custom_id"]),
+                    )
+                conn.commit()
+                log_run_event(mode="batch", event="batch_submitted", status="success", extra={"batch_id": batch_id, "provider": "siliconflow", "count": len(requests)})
+                if os.path.exists(ds_file):
+                    os.remove(ds_file)
+                return len(requests), 0
+            except Exception as sf_e:
+                console.print(f"[red]SiliconFlow 退路提交也失败: {sf_e}")
+                err_msg = f"{err_msg}；SiliconFlow 退路: {sf_e}"
+
         console.print(f"[bold red]{err_msg}")
         
         # 将本轮队列中的文献在 DB 中全部标为 SUBMIT_FAILED 并保存错误原因以防卡死
@@ -472,8 +527,8 @@ def fetch_batch() -> dict:
         for job_id, provider in jobs:
             console.print(f"检查 {provider} 任务: {job_id}")
             try:
-                if provider == "deepseek":
-                    comp_cnt, fail_cnt = _fetch_deepseek_results(job_id, llm_router, c, conn)
+                if provider in ("deepseek", "siliconflow"):
+                    comp_cnt, fail_cnt = _fetch_deepseek_results(job_id, llm_router, c, conn, provider=provider)
                 elif provider == "gemini":
                     comp_cnt, fail_cnt = _fetch_gemini_results(job_id, llm_router, c, conn)
                 else:
@@ -481,7 +536,13 @@ def fetch_batch() -> dict:
                 report["completed"] += comp_cnt
                 report["failed"] += fail_cnt
             except Exception as e:
-                console.print(f"[red]检查云端任务 {job_id} 时发生未知崩溃: {e}")
+                err_str = str(e)
+                if "404" in err_str or "not found" in err_str.lower():
+                    console.print(f"[yellow]批次 {job_id} 在云端已不可达（404），标记为 BATCH_FAILED 以触发自动重试。[/yellow]")
+                    _mark_batch_failed(job_id, f"Batch 404 不可达: {err_str}", c, conn)
+                    report["failed"] += 1
+                else:
+                    console.print(f"[red]检查云端任务 {job_id} 时发生未知崩溃: {e}")
 
     # 导出 COMPLETED 文献
     report["exported"] = _export_completed(c, conn)
@@ -520,8 +581,15 @@ def _read_batch_file(file_ref: str, client) -> str:
     return client.files.content(file_ref).content.decode("utf-8")
 
 
-def _fetch_deepseek_results(job_id: str, llm_router: LLMRouter, c, conn) -> tuple[int, int]:
-    ds_client = llm_router.deepseek_client
+def _fetch_deepseek_results(job_id: str, llm_router: LLMRouter, c, conn, provider: str = "deepseek") -> tuple[int, int]:
+    if provider == "siliconflow":
+        sf_key = os.getenv("SILICONFLOW_API_KEY")
+        sf_base = os.getenv("SILICONFLOW_API_BASE", "").rstrip("/")
+        from openai import OpenAI as SfOpenAI
+        ds_client = SfOpenAI(api_key=sf_key, base_url=sf_base, timeout=180)
+    else:
+        ds_client = llm_router.deepseek_client
+    label = {"deepseek": "DeepSeek", "siliconflow": "SiliconFlow"}.get(provider, provider)
 
     @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10), reraise=True)
     def do_fetch_status():
@@ -532,7 +600,7 @@ def _fetch_deepseek_results(job_id: str, llm_router: LLMRouter, c, conn) -> tupl
     if not status_val and hasattr(status, "data") and isinstance(status.data, dict):
         status_val = status.data.get("status")
         
-    console.print(f"  DeepSeek 云端状态: {status_val}")
+    console.print(f"  {label} 云端状态: {status_val}")
     
     # 云端成功：正常解析
     if status_val == "completed":
@@ -730,9 +798,17 @@ def _export_completed(c, conn) -> int:
                 images.extend(glob.glob(os.path.join(images_dir, "**", ext), recursive=True))
         images = [os.path.abspath(img) for img in images]
 
-        # 导出 Obsidian，携带 doc_id 以确保生成带哈希的安全跨平台相对附件笔记
+        # 导出到「文献笔记/二级分类」，附件统一放「附件/文献」，避免 vault 根目录散乱。
+        source_meta = get_import_metadata(pdf_path, os.path.dirname(settings.DB_PATH))
+        title = source_meta.get("source_title") or title
+        category = source_meta.get("category") or "未分类"
+        category = "".join(c for c in category if c.isalnum() or c in " -_").strip() or "未分类"
+        note_dir = os.path.join(settings.OBSIDIAN_PAPERS_DIR, category)
         note_meta = build_note_metadata(title, md_text or "", lang)
-        note_path = generate_obsidian_note(note_meta, analysis, images, settings.OBSIDIAN_VAULT_DIR, doc_id)
+        note_path = generate_obsidian_note(
+            note_meta, analysis, images, note_dir, doc_id,
+            attachments_root=settings.OBSIDIAN_ATTACHMENTS_DIR,
+        )
         note_filename = os.path.basename(note_path)
         obsidian_link_name = os.path.splitext(note_filename)[0]
 
@@ -746,6 +822,7 @@ def _export_completed(c, conn) -> int:
         excel_rows.append({
             "文献ID": doc_id,
             "标题": title,
+            "源分类": category,
             "作者": analysis.get("authors", ""),
             "年份": analysis.get("year", ""),
             "期刊": analysis.get("journal", ""),

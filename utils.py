@@ -29,6 +29,8 @@ class Settings(BaseModel):
     INPUT_PDF_DIR: str = "./input_pdfs"
     MINERU_OUTPUT_DIR: str = "./mineru_output"
     OBSIDIAN_VAULT_DIR: str = "./obsidian_vault"
+    OBSIDIAN_PAPERS_DIR: str = "./obsidian_vault/文献笔记"
+    OBSIDIAN_ATTACHMENTS_DIR: str = "./obsidian_vault/附件/文献"
     EXCEL_OUTPUT_PATH: str = "./data/knowledge_base.xlsx"
     PROCESSED_PDF_DIR: str = "./processed_pdfs"
     FAILED_PDF_DIR: str = "./failed_pdfs"
@@ -41,6 +43,14 @@ class Settings(BaseModel):
     BATCH_FETCH_TIME_2: str = "13:30"
     BATCH_SIZE_LIMIT: int = 30
     WEBHOOK_URL: str = ""
+
+    # ── 只读源资料同步 ──
+    SOURCE_LIBRARY_DIR: str = ""
+    SOURCE_IMPORT_INTERVAL_MINUTES: int = 30
+    SOURCE_DOCUMENT_BATCH_LIMIT: int = 50
+    SOURCE_PDF_QUEUE_LIMIT: int = 20
+    DOC_SYNC_BATCH_LIMIT: int = 100
+    SOURCE_BOOK_QUEUE_LIMIT: int = 2
 
     # ── 及时入库调度（间隔驱动，替代固定时刻） ──
     BATCH_SCAN_INTERVAL_MINUTES: int = 30    # 扫描 input_pdfs 并提交 Batch 的间隔
@@ -55,6 +65,7 @@ class Settings(BaseModel):
     # 查询侧（mcp_server/review.py）永远走在线：本地单条要 195 秒冷启动，做不了交互。
     REVIEW_EMBED_BACKEND: str = "local"
     LOCAL_EMBEDDING_MODEL_PATH: str = ""
+    EMBEDDING_LOCAL_BATCH_SIZE: int = 8
     NIGHTLY_INDEX_DEADLINE: str = "08:00"     # 夜间嵌入任务的收工时间（HH:MM，到点存盘退出）
     RERANK_MODEL: str = "Qwen/Qwen3-Reranker-8B"
     RERANK_ENABLE: bool = True
@@ -80,6 +91,7 @@ class Settings(BaseModel):
     BOOK_PROCESSED_DIR: str = "./processed_books"  # 已入库的教材原件归档（与 PROCESSED_PDF_DIR 平行）
     BOOK_FAILED_DIR: str = "./failed_books"        # 文件本身损坏、重试也没意义的教材（与 FAILED_PDF_DIR 平行）
     BOOK_INTAKE_TIME: str = "03:00"           # 每日教材定时入库任务启动时间（HH:MM，本地时区）
+    BOOK_INTAKE_ENABLED: bool = True
     BOOK_DAILY_PAGE_BUDGET: int = 2000        # 每晚最多处理的 PDF 总页数，用完留到下一晚（EPUB 走 pandoc 不占此预算）
     REVIEW_INSERT_FIGURES: bool = True       # 综述是否自动插入相关论文图表
     REVIEW_FIGURES_PER_SECTION: int = 2      # 每章节最多插图数
@@ -104,6 +116,8 @@ def get_settings() -> Settings:
                 "INPUT_PDF_DIR": os.getenv("INPUT_PDF_DIR", "./input_pdfs"),
                 "MINERU_OUTPUT_DIR": os.getenv("MINERU_OUTPUT_DIR", "./mineru_output"),
                 "OBSIDIAN_VAULT_DIR": os.getenv("OBSIDIAN_VAULT_DIR", "./obsidian_vault"),
+                "OBSIDIAN_PAPERS_DIR": os.getenv("OBSIDIAN_PAPERS_DIR", "./obsidian_vault/文献笔记"),
+                "OBSIDIAN_ATTACHMENTS_DIR": os.getenv("OBSIDIAN_ATTACHMENTS_DIR", "./obsidian_vault/附件/文献"),
                 "EXCEL_OUTPUT_PATH": os.getenv("EXCEL_OUTPUT_PATH", "./data/knowledge_base.xlsx"),
                 "PROCESSED_PDF_DIR": os.getenv("PROCESSED_PDF_DIR", "./processed_pdfs"),
                 "FAILED_PDF_DIR": os.getenv("FAILED_PDF_DIR", "./failed_pdfs"),
@@ -115,6 +129,12 @@ def get_settings() -> Settings:
                 "BATCH_FETCH_TIME_2": os.getenv("BATCH_FETCH_TIME_2", "13:30"),
                 "BATCH_SIZE_LIMIT": int(os.getenv("BATCH_SIZE_LIMIT", "30")),
                 "WEBHOOK_URL": os.getenv("WEBHOOK_URL", ""),
+                "SOURCE_LIBRARY_DIR": os.getenv("SOURCE_LIBRARY_DIR", ""),
+                "SOURCE_IMPORT_INTERVAL_MINUTES": int(os.getenv("SOURCE_IMPORT_INTERVAL_MINUTES", "30")),
+                "SOURCE_DOCUMENT_BATCH_LIMIT": int(os.getenv("SOURCE_DOCUMENT_BATCH_LIMIT", "50")),
+                "SOURCE_PDF_QUEUE_LIMIT": int(os.getenv("SOURCE_PDF_QUEUE_LIMIT", "20")),
+                "DOC_SYNC_BATCH_LIMIT": int(os.getenv("DOC_SYNC_BATCH_LIMIT", "100")),
+                "SOURCE_BOOK_QUEUE_LIMIT": int(os.getenv("SOURCE_BOOK_QUEUE_LIMIT", "2")),
                 "BATCH_SCAN_INTERVAL_MINUTES": int(os.getenv("BATCH_SCAN_INTERVAL_MINUTES", "30")),
                 "BATCH_FETCH_INTERVAL_MINUTES": int(os.getenv("BATCH_FETCH_INTERVAL_MINUTES", "120")),
                 "EMBEDDING_MODEL": os.getenv("EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-8B"),
@@ -137,6 +157,7 @@ def get_settings() -> Settings:
                 "REVIEW_EVIDENCE_N": int(os.getenv("REVIEW_EVIDENCE_N", "10")),
                 "REVIEW_EMBED_BACKEND": os.getenv("REVIEW_EMBED_BACKEND", "local"),
                 "LOCAL_EMBEDDING_MODEL_PATH": os.getenv("LOCAL_EMBEDDING_MODEL_PATH", ""),
+                "EMBEDDING_LOCAL_BATCH_SIZE": int(os.getenv("EMBEDDING_LOCAL_BATCH_SIZE", "8")),
                 "NIGHTLY_INDEX_DEADLINE": os.getenv("NIGHTLY_INDEX_DEADLINE", "08:00"),
                 "REVIEW_MAP_CONCURRENCY": int(os.getenv("REVIEW_MAP_CONCURRENCY", "8")),
                 "REVIEW_OUTPUT_DIR": os.getenv("REVIEW_OUTPUT_DIR", "./obsidian_vault/reviews"),
@@ -147,6 +168,7 @@ def get_settings() -> Settings:
                 "BOOK_PROCESSED_DIR": os.getenv("BOOK_PROCESSED_DIR", "./processed_books"),
                 "BOOK_FAILED_DIR": os.getenv("BOOK_FAILED_DIR", "./failed_books"),
                 "BOOK_INTAKE_TIME": os.getenv("BOOK_INTAKE_TIME", "03:00"),
+                "BOOK_INTAKE_ENABLED": os.getenv("BOOK_INTAKE_ENABLED", "true").lower() == "true",
                 "BOOK_DAILY_PAGE_BUDGET": int(os.getenv("BOOK_DAILY_PAGE_BUDGET", "2000")),
                 "REVIEW_INSERT_FIGURES": os.getenv("REVIEW_INSERT_FIGURES", "true").lower() == "true",
                 "REVIEW_FIGURES_PER_SECTION": int(os.getenv("REVIEW_FIGURES_PER_SECTION", "2")),
@@ -320,6 +342,7 @@ def generate_obsidian_note(
     obsidian_dir: str,
     doc_id: str,
     template_path: Path | None = None,
+    attachments_root: str | None = None,
 ) -> str:
     """渲染 Obsidian Markdown 笔记，将提取的图片拷贝到 vault 的相对附件子目录下。
     用 '文献ID' 哈希对文件名防覆盖，图片链接采用相对路径跨系统自适应。
@@ -345,9 +368,10 @@ def generate_obsidian_note(
     with open(template_path, "r", encoding="utf-8") as f:
         template = Template(f.read())
 
-    # 1. 建立相对附件目录 obsidian_vault/attachments/<doc_id>/
-    attachments_rel_path = os.path.join("attachments", doc_id)
-    attachments_dir = os.path.join(obsidian_dir, attachments_rel_path)
+    os.makedirs(obsidian_dir, exist_ok=True)
+    # 1. 笔记与附件分开：附件集中在 vault/附件/文献/<doc_id>/。
+    attachments_base = attachments_root or os.path.join(obsidian_dir, "attachments")
+    attachments_dir = os.path.join(attachments_base, doc_id)
     os.makedirs(attachments_dir, exist_ok=True)
 
     # 2. 拷贝图片并转换为相对路径链接
@@ -358,8 +382,8 @@ def generate_obsidian_note(
             dest_path = os.path.join(attachments_dir, img_name)
             try:
                 shutil.copy2(img_path, dest_path)
-                # 使用相对路径，如 "attachments/a1b2c3d4/figure.png" 写入笔记
-                relative_link = f"attachments/{doc_id}/{img_name}".replace("\\", "/")
+                # 从当前分类笔记目录生成跨平台相对链接。
+                relative_link = os.path.relpath(dest_path, obsidian_dir).replace("\\", "/")
                 relative_image_links.append(relative_link)
             except Exception as e:
                 print(f"[yellow]拷贝图片到附件目录失败 {img_path}: {e}")

@@ -46,6 +46,37 @@ input_pdfs/
 
 ## 🚀 快速开始
 
+### 已有混合资料库（只读导入 PDF）
+
+若资料散落在多级目录，可在 `.env` 设置 `SOURCE_LIBRARY_DIR`。新增的
+`source_importer.py` 会递归扫描并保持源目录只读：
+
+- 仅 PDF 会被复制到 `INPUT_PDF_DIR` 交给论文流水线（按**内容哈希去重**，
+  重复副本只处理一次，暂存文件名带哈希前缀）；
+- DOCX/HTML/MD/TXT/EPUB 等其它格式一律跳过，不转换、不移动；
+- manifest 记录文件指纹与**二级分类**（如 `分类/B_操控/...` → `B_操控`）；
+- `SOURCE_PDF_QUEUE_LIMIT` 控制待处理 PDF 数，避免一次把上千份 PDF 全部送入付费 API。
+
+```bash
+# 先盘点与预演（不会写文件）
+python source_importer.py scan --source "E:/资料"
+python source_importer.py import --source "E:/资料" --vault "F:/个人知识库" \
+  --data-root "F:/literature-workflow-data" --dry-run
+```
+
+### Obsidian 输出结构
+
+笔记与附件分离，避免 vault 根目录散乱：
+
+```text
+F:/个人知识库/
+├── 文献笔记/            # 生成的文献笔记（OBSIDIAN_PAPERS_DIR）
+│   └── B_操控/          # 按源资料二级分类归档
+│       └── 标题_文档ID前8位.md
+├── 附件/文献/<doc_id>/  # 论文图表附件（OBSIDIAN_ATTACHMENTS_DIR）
+└── 文献综述/            # review.py 生成的综述（REVIEW_OUTPUT_DIR）
+```
+
 ### 1. 环境准备
 
 推荐使用 Python 3.10+。克隆项目后安装依赖：
@@ -166,6 +197,10 @@ docker compose exec literature-analyzer python cli.py reset --failed
 - `obsidian_template.md`: Jinja2 模板，定义了生成的 Obsidian 笔记排版样式。⚠️ 目前**是按期刊论文写死的**——tag 恒为 `#paper`，抬头恒为「期刊/会议」，专利和标准的笔记也照这个印。原因是渲染发生在导出阶段，那时 `enrich` 还没跑、`doc_type` 尚未判定，模板拿不到类型。参考文献著录不受影响（走 `stages.format_reference`，按 8 种类型分支）。
 - `review.py` + `litreview/`: 综述生成器（分块 → Qwen3-Embedding 向量检索 → Qwen3-Reranker 重排 → 证据打分 → 带引用归纳）。
 - `review_template.md`: 综述笔记的 Jinja2 模板。
+- `doc_ingest.py`: **文本资料（DOCX/MD/HTML/TXT）向量化入库**——不走 MinerU/LLM，纯提取正文 → Obsidian 笔记 → 分块 → 嵌入，与 PDF 共用向量空间。`python doc_ingest.py sync --source <目录>` 全量，daemon 每 30 分钟增量。三层提取兜底（python-docx → pandoc → LibreOffice）。
+- `source_importer.py`: 外部资料库**只读**导入器（PDF 走全流水线，其它格式跳过），SHA-256 去重 + manifest 断点续跑。
+- `mcp_server.cmd` / `mcp_server.sh`: 文献库 MCP server 的 Windows / Unix 启动器（Hermes 用 .sh，Codex / Cherry Studio 用 .cmd）。
+- `run_daemon.cmd`: Windows 下一键启动 daemon（带单实例锁 `daemon.lock`，避免重复启动）。
 
 ## 📝 综述生成器（litreview）
 

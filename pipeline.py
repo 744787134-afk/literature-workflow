@@ -15,6 +15,7 @@ from rich.progress import (
 from mineru_client import MinerUClient
 from llm_router import LLMRouter
 from utils import init_dirs, build_note_metadata, generate_obsidian_note, export_to_excel, get_settings, calculate_pdf_hash, extract_original_abstract, load_processed_hashes, save_processed_hash, log_run_event, MIN_MARKDOWN_CHARS
+from source_importer import get_import_metadata
 
 # ── 强前置校验配置 ──────────────────────────────────────────────────────────
 settings = get_settings()
@@ -71,7 +72,8 @@ def main():
 
         for pdf_path in pdf_files:
             filename = os.path.basename(pdf_path)
-            title = os.path.splitext(filename)[0]
+            source_meta = get_import_metadata(pdf_path, os.path.dirname(settings.DB_PATH))
+            title = source_meta.get("source_title") or os.path.splitext(filename)[0]
             
             # 计算稳定的 SHA-256 ID，规避同名覆盖风险
             doc_id = calculate_pdf_hash(pdf_path)
@@ -167,8 +169,14 @@ def main():
 
             # Step 3: 保存 Obsidian 笔记，传入唯一 ID 防覆盖，并且图片复制并转为相对路径
             progress.update(main_task, description=f"[green]生成笔记: {filename}")
+            category = source_meta.get("category") or "未分类"
+            category = "".join(c for c in category if c.isalnum() or c in " -_").strip() or "未分类"
+            note_dir = os.path.join(settings.OBSIDIAN_PAPERS_DIR, category)
             note_meta = build_note_metadata(title, md_text, analysis.get("language", ""))
-            note_path = generate_obsidian_note(note_meta, analysis, images, settings.OBSIDIAN_VAULT_DIR, doc_id)
+            note_path = generate_obsidian_note(
+                note_meta, analysis, images, note_dir, doc_id,
+                attachments_root=settings.OBSIDIAN_ATTACHMENTS_DIR,
+            )
             note_filename = os.path.basename(note_path)
             obsidian_link_name = os.path.splitext(note_filename)[0]
 
@@ -188,6 +196,7 @@ def main():
             excel_rows.append({
                 "文献ID": doc_id,
                 "标题": title,
+                "源分类": category,
                 "作者": analysis.get("authors", ""),
                 "年份": analysis.get("year", ""),
                 "期刊": analysis.get("journal", ""),

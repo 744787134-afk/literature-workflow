@@ -62,6 +62,17 @@ class VectorStore:
             UNIQUE(doc_id, chunk_index)
         )""")
         c.execute("CREATE INDEX IF NOT EXISTS idx_review_chunks_doc ON review_chunks(doc_id)")
+        # 文本资料（DOCX/MD/HTML/TXT 等，不经 MinerU/LLM）的元数据，doc_id=内容sha256
+        c.execute("""CREATE TABLE IF NOT EXISTS source_docs (
+            doc_id      TEXT PRIMARY KEY,
+            title       TEXT NOT NULL,
+            category    TEXT NOT NULL DEFAULT '未分类',
+            source_rel  TEXT NOT NULL,
+            format      TEXT NOT NULL DEFAULT '',
+            sha256      TEXT NOT NULL,
+            imported_at TEXT DEFAULT (datetime('now','localtime'))
+        )""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_source_docs_cat ON source_docs(category)")
         c.execute("""CREATE TABLE IF NOT EXISTS review_index_meta (
             doc_id     TEXT PRIMARY KEY,
             md_hash    TEXT NOT NULL,
@@ -195,6 +206,18 @@ class VectorStore:
     def mark_embedded(self, doc_id: str) -> None:
         conn = self._conn()
         conn.execute("UPDATE review_index_meta SET embedded=1 WHERE doc_id=?", (doc_id,))
+        conn.commit()
+        conn.close()
+
+    def upsert_source_doc(self, doc_id: str, title: str, category: str,
+                          source_rel: str, fmt: str, sha256: str) -> None:
+        """登记文本资料（DOCX/MD/HTML 等）元数据，供检索时展示来源。"""
+        conn = self._conn()
+        conn.execute(
+            """INSERT OR REPLACE INTO source_docs (doc_id, title, category, source_rel, format, sha256)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (doc_id, title, category, source_rel, fmt, sha256),
+        )
         conn.commit()
         conn.close()
 
@@ -365,6 +388,27 @@ class VectorStore:
                 if v:
                     meta[k] = str(v)
             out[doc_id] = meta
+
+        # 文本资料（source_docs）补全：检索命中的 DOCX/MD/HTML 等不在 papers 表
+        if doc_ids:
+            marks = ",".join("?" * len(doc_ids))
+            c2 = self._conn().cursor()
+            rows2 = c2.execute(
+                f"""SELECT doc_id, title, category, source_rel, format
+                    FROM source_docs WHERE doc_id IN ({marks})""",
+                doc_ids,
+            ).fetchall()
+            c2.connection.close()
+            for (doc_id, title, category, source_rel, fmt) in rows2:
+                out[doc_id] = {
+                    "title": title, "language": "zh",
+                    "authors": "", "journal": "", "year": "", "tldr": "",
+                    "title_zh": title, "title_en": "", "doi": "", "keywords": "",
+                    "doc_type": "report", "publisher": "", "pub_place": "", "edition": "",
+                    "patent_no": "", "filing_date": "", "legal_status": "",
+                    "status_checked_at": "", "doc_no": "", "url": "", "effective_date": "",
+                    "source_rel": source_rel, "category": category, "format": fmt,
+                }
         return out
 
     # ── 规范性文件（专利 / 标准）──────────────────────────────────────────

@@ -82,6 +82,64 @@ _state = {"client": None, "store": None, "embedder": None, "reranker": None}
 _jobs = {}          # job_id -> {status, log, output, error, ...}
 _jobs_lock = threading.Lock()
 
+# ── 综述任务持久化：任务状态写盘，MCP 重启后不丢记录 ──────────────────────────
+# 任务存为 <DB 目录>/reviews_jobs/<job_id>.json。start_review 创建时写盘，
+# 状态变更（done/failed）时写盘；MCP 启动时扫描目录恢复历史任务。
+_jobs_dir = os.path.join(os.path.dirname(os.path.abspath(settings.DB_PATH)), "reviews_jobs")
+os.makedirs(_jobs_dir, exist_ok=True)
+
+
+def _job_file(job_id: str) -> str:
+    # 只允许 job_id 为时间戳格式（YYYYMMDD_HHMMSS），防止路径注入
+    if not job_id or not job_id.replace("_", "").isdigit():
+        return os.path.join(_jobs_dir, "invalid.json")
+    return os.path.join(_jobs_dir, f"{job_id}.json")
+
+
+def _clean_job(job: dict) -> dict:
+    """只保留可 JSON 序列化的字段（log、error 等可能含超大对象，截断防范）。"""
+    out = {
+        "status": job.get("status", ""),
+        "topic": job.get("topic", ""),
+        "started_at": job.get("started_at", ""),
+        "output": job.get("output", ""),
+        "docx": job.get("docx", ""),
+        "error": (job.get("error") or "")[-2000:],
+        "summary": job.get("summary", ""),
+    }
+    out["log"] = (job.get("log") or [])[-50:]  # 只存最近 50 条日志
+    return out
+
+
+def _save_job(job_id: str) -> None:
+    try:
+        job = _jobs.get(job_id)
+        if not job:
+            return
+        fp = _job_file(job_id)
+        with open(fp, "w", encoding="utf-8") as f:
+            json.dump(_clean_job(job), f, ensure_ascii=False)
+    except Exception as e:
+        logger.warning(f"综述任务 {job_id} 持久化失败: {e}")
+
+
+def _load_jobs() -> None:
+    """启动时扫描目录，把历史任务恢复到 _jobs（供重启后 review_status 查询）。"""
+    if not os.path.isdir(_jobs_dir):
+        return
+    with _jobs_lock:
+        for fn in sorted(os.listdir(_jobs_dir)):
+            if not fn.endswith(".json") or fn == "invalid.json":
+                continue
+            jid = fn[:-5]
+            try:
+                with open(os.path.join(_jobs_dir, fn), encoding="utf-8") as f:
+                    job = json.load(f)
+                _jobs.setdefault(jid, job)
+            except Exception as e:
+                logger.warning(f"加载任务 {jid} 失败: {e}")
+
+
 
 def _client():
     if _state["client"] is None:
@@ -179,8 +237,9 @@ def search_literature(query: str, top_k: int = 8, corpus: str = "all") -> str:
         kt = m.get("doc_type") or "paper"
         no = m.get("patent_no") or m.get("doc_no") or ""
         kind = "" if kt == "paper" else f"[{dt.label(kt)}{' ' + no if no else ''}]"
+        src_tag = f" 来源:{m.get('source_rel', '')}" if m.get("source_rel") else ""
         out.append(f"[{i}] {kind}《{title}》({m.get('year') or '年份不详'}) "
-                   f"小节:{r.section_title or '-'} 相关度:{sc:.3f} 文献ID:{r.doc_id[:8]}\n"
+                   f"小节:{r.section_title or '-'} 相关度:{sc:.3f} 文献ID:{r.doc_id[:8]}{src_tag}\n"
                    f"{r.content[:800]}\n")
     return "\n".join(out)
 
@@ -329,6 +388,7 @@ def _run_review_job(job_id: str, topic: str, focus: str, words: int,
     def log(msg):
         with _jobs_lock:
             job["log"].append(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+            _save_job(job_id)  # 每写一条日志即持久化，重启不丢进度
 
     try:
         client = _client()
@@ -438,6 +498,7 @@ def start_review(topic: str, focus: str = "", words: int = 0,
         _jobs[job_id] = {"status": "running", "topic": topic, "log": [],
                          "output": "", "docx": "", "error": "", "summary": "",
                          "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+        _save_job(job_id)  # 创建即落盘，重启后仍可查
     threading.Thread(target=_run_review_job, daemon=True,
                      args=(job_id, topic, focus, words, sections, outline_json)).start()
     note = f"（注意：当前已有 {len(running)} 个任务在跑，同时多跑会更慢更贵）" if running else ""
@@ -455,7 +516,12 @@ def review_status(job_id: str = "") -> str:
         jid = job_id or sorted(_jobs.keys())[-1]
         job = _jobs.get(jid)
         if not job:
-            return f"未找到任务 {jid}（MCP 服务重启后旧任务记录会丢失）。现有任务: {', '.join(_jobs)}"
+            # 内存无记录 → 尝试从磁盘恢复（MCP 重启后历史任务仍可查）
+            _load_jobs()
+            job = _jobs.get(jid)
+        if not job:
+            return (f"未找到任务 {jid}。注意：任务在 MCP 服务重启时若未完成且未落盘，"
+                    f"记录已无法恢复（已完成的任务始终可查）。现有任务: {', '.join(sorted(_jobs))}")
         lines = [f"任务 {jid}（{job['topic']}）状态: {job['status']}，启动于 {job['started_at']}"]
         lines += job["log"][-8:]
         if job["status"] == "done":
@@ -469,6 +535,7 @@ def review_status(job_id: str = "") -> str:
 
 
 if __name__ == "__main__":
+    _load_jobs()  # 启动时恢复历史综述任务记录（重启不丢）
     logger.info("MCP server 就绪，进入 stdio 事件循环")
     try:
         mcp.run()

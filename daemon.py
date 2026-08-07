@@ -18,6 +18,35 @@ settings = get_settings()
 console = Console()
 
 
+def source_import_job():
+    """从外部资料库只读导入 PDF；其它格式保持原样、不进入知识库。"""
+    source = settings.SOURCE_LIBRARY_DIR
+    if not source:
+        return {}
+    try:
+        from source_importer import import_sources
+
+        data_root = os.path.dirname(settings.DB_PATH)
+        os.makedirs(settings.INPUT_PDF_DIR, exist_ok=True)
+        queued_pdfs = sum(
+            1 for name in os.listdir(settings.INPUT_PDF_DIR)
+            if os.path.isfile(os.path.join(settings.INPUT_PDF_DIR, name)) and name.lower().endswith(".pdf")
+        )
+        pdf_slots = max(0, settings.SOURCE_PDF_QUEUE_LIMIT - queued_pdfs)
+        reports = {"pdf": import_sources(
+            source, settings.OBSIDIAN_VAULT_DIR, data_root,
+            kinds={"pdf"}, limit=pdf_slots, pdf_queue_dir=settings.INPUT_PDF_DIR,
+        )}
+        imported = reports["pdf"].imported
+        failed = reports["pdf"].failed
+        if imported or failed:
+            console.print(f"[cyan]PDF 源资料同步：新增 {imported}，失败 {failed}（其它格式跳过，原目录保持只读）[/cyan]")
+        return reports
+    except Exception as e:
+        console.print(f"[red]源资料同步异常: {e}")
+        return {}
+
+
 def send_notification(title, message):
     """发送轻量级消息推送 (如 Server酱, Bark, 飞书, 钉钉等)。
     使用 requests.get(..., params=...) 对 URL 参数进行自动安全编码，规避字符串拼接漏洞。
@@ -137,6 +166,52 @@ def batch_fetch_job():
         send_notification("Batch 拉取异常", f"发生错误:\n{str(e)}")
 
 
+def _doc_ingest_running() -> bool:
+    """是否有独立的 doc_ingest.py 全量进程在跑。有则跳过 daemon 的增量同步，避免 manifest 并发写。
+
+    限定匹配：进程名必须是 python（排除 bash/history/命令行里偶然含 'doc_ingest' 字样的进程），
+    且命令行同时含 'doc_ingest' 与 'sync'。否则会把含该字符串的查询进程误判为全量在跑。
+    """
+    try:
+        import subprocess
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'python' -and $_.CommandLine -match 'doc_ingest.py sync' } | Measure-Object | Select-Object -ExpandProperty Count"],
+            capture_output=True, text=True, timeout=15)
+        n = int(out.stdout.strip() or 0)
+        return n > 0
+    except Exception:
+        return False
+
+
+def doc_sync_job():
+    """文本资料（DOCX/MD/HTML/TXT）只读同步 + 增量向量化，每轮一批，防止阻塞主循环。"""
+    console.print(f"\n[bold cyan][{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] 开始同步文本资料并向量化...[/bold cyan]")
+    if _doc_ingest_running():
+        console.print("[dim]检测到独立的 doc_ingest 全量进程在运行，跳过本次增量同步以避免 manifest 并发写。")
+        return
+    try:
+        from doc_ingest import sync_docs
+        from pathlib import Path as P
+        source = P(settings.SOURCE_LIBRARY_DIR)
+        if not source.exists():
+            console.print("[red]源目录不存在，跳过文本资料同步。")
+            return
+        vault = P(settings.OBSIDIAN_VAULT_DIR)
+        data = P(os.path.dirname(settings.DB_PATH))
+        r = sync_docs(source, vault, data, limit=getattr(settings, "DOC_SYNC_BATCH_LIMIT", 100))
+        if r["embedded"] > 0 or r["extracted"] > 0:
+            msg = (f"文本资料同步: 提取 {r['extracted']} | 嵌入 {r['embedded']} ({r['chunks']} 块) | "
+                   f"跳过 {r['skipped']} | 失败 {r['failed']}")
+            console.print(f"[bold green]{msg}")
+            send_notification("文本资料向量化", msg)
+        else:
+            console.print(f"[dim]文本资料无新增（跳过 {r['skipped']}，已全部处理）。")
+    except Exception as e:
+        console.print(f"[red]文本资料同步异常: {e}")
+        send_notification("文本资料同步异常", f"发生错误:\n{str(e)}")
+
+
 def main():
     console.rule("[bold green]文献处理常驻服务 (Daemon) 已启动")
     console.print(f"当前运行模式: [bold yellow]{settings.RUN_MODE}[/bold yellow]")
@@ -144,7 +219,19 @@ def main():
     # 建立持久化数据目录，包括统一的 data/ 文件夹
     data_dir = os.path.dirname(settings.EXCEL_OUTPUT_PATH)
     init_dirs(data_dir)
-    
+
+    if settings.SOURCE_LIBRARY_DIR:
+        console.print(
+            f"源资料只读同步: 仅处理 PDF，每 {settings.SOURCE_IMPORT_INTERVAL_MINUTES} 分钟；"
+            f"队列上限 {settings.SOURCE_PDF_QUEUE_LIMIT}"
+        )
+        source_import_job()
+        schedule.every(settings.SOURCE_IMPORT_INTERVAL_MINUTES).minutes.do(source_import_job)
+        console.print(f"文本资料（DOCX/MD/HTML/TXT）同步+向量化: 每 {settings.SOURCE_IMPORT_INTERVAL_MINUTES} 分钟一批"
+                      f"（上限 {getattr(settings, 'DOC_SYNC_BATCH_LIMIT', 100)} 份/轮）")
+        doc_sync_job()
+        schedule.every(settings.SOURCE_IMPORT_INTERVAL_MINUTES).minutes.do(doc_sync_job)
+
     if settings.RUN_MODE.lower() == "batch":
         console.print(
             f"调度策略: 每 {settings.BATCH_SCAN_INTERVAL_MINUTES} 分钟扫描并提交任务, "
@@ -165,9 +252,12 @@ def main():
 
     # 教材定时入库：与论文的 RUN_MODE 无关，固定每天跑一次（不做冷启动即时执行，
     # 否则容器重启时间不对就会在非预期时刻触发一次）
-    console.print(f"调度策略: 每日 {settings.BOOK_INTAKE_TIME} 定时入库教材，"
-                  f"每晚最多处理 {settings.BOOK_DAILY_PAGE_BUDGET} 页 PDF")
-    schedule.every().day.at(settings.BOOK_INTAKE_TIME).do(book_intake_job)
+    if settings.BOOK_INTAKE_ENABLED:
+        console.print(f"调度策略: 每日 {settings.BOOK_INTAKE_TIME} 定时入库教材，"
+                      f"每晚最多处理 {settings.BOOK_DAILY_PAGE_BUDGET} 页 PDF")
+        schedule.every().day.at(settings.BOOK_INTAKE_TIME).do(book_intake_job)
+    else:
+        console.print("教材/EPUB 自动入库已关闭（本机仅处理 PDF）。")
 
     # 主循环
     while True:

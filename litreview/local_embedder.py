@@ -21,17 +21,24 @@ class LocalEmbedder:
     """懒加载：构造时不碰权重，第一次 embed 才把 15G 读进来。"""
 
     def __init__(self, model_path: str, dim: int, batch_size: int = 4,
-                 threads: int = 12, query_instruction: str = ""):
+                 threads: int = 12, query_instruction: str = "", device: str = "auto"):
         self.model_path = model_path
         self.dim = dim
         self.batch_size = batch_size
         self.threads = threads          # 12 = 物理核数，实测最优（24 是超线程后的逻辑核）
         self.query_instruction = query_instruction
+        self.device = device            # "auto" | "cuda" | "cpu"
         self._model = None
 
     @property
     def loaded(self) -> bool:
         return self._model is not None
+
+    def _resolve_device(self):
+        import torch
+        if self.device != "auto":
+            return self.device
+        return "cuda" if torch.cuda.is_available() else "cpu"
 
     def _ensure_loaded(self):
         if self._model is not None:
@@ -39,13 +46,21 @@ class LocalEmbedder:
         import torch
         from sentence_transformers import SentenceTransformer
 
-        torch.set_num_threads(self.threads)
-        try:
-            self._model = SentenceTransformer(
-                self.model_path, model_kwargs={"dtype": torch.bfloat16})
-        except TypeError:               # sentence-transformers < 5 用的是 torch_dtype
-            self._model = SentenceTransformer(
-                self.model_path, model_kwargs={"torch_dtype": torch.bfloat16})
+        dev = self._resolve_device()
+        if dev == "cpu":
+            torch.set_num_threads(self.threads)
+            # CPU 上用 bfloat16 省内存（速度本就不快，主要省 RAM）
+            try:
+                self._model = SentenceTransformer(
+                    self.model_path, model_kwargs={"dtype": torch.bfloat16})
+            except TypeError:
+                self._model = SentenceTransformer(
+                    self.model_path, model_kwargs={"torch_dtype": torch.bfloat16})
+        else:
+            # GPU：不传 dtype。实测传 bfloat16/fp16 会把加载导到一条 CPU 慢路径
+            #（逐权重转换、数十倍慢），而默认 fp32 加载 9 秒内 398 个权重全部进显存。
+            # 7.6B fp32 ≈ 15GB，RTX 5060 Ti 16GB 能容纳。
+            self._model = SentenceTransformer(self.model_path, device=dev)
 
     def embed_texts(self, texts, progress_cb=None) -> np.ndarray:
         """文档侧嵌入：不加 instruction 前缀（与线上 embed_texts 一致）。"""

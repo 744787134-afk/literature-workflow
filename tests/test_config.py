@@ -13,6 +13,7 @@ _CREDENTIAL_VARS = (
     "GEMINI_API_KEY",
     "SILICONFLOW_API_KEY",
     "SILICONFLOW_API_BASE",
+    "LOCAL_EMBEDDING_MODEL_PATH",
 )
 
 
@@ -32,6 +33,34 @@ def test_settings_load_without_api_credentials(monkeypatch):
     assert settings.DEEPSEEK_API_KEY == ""
     assert settings.GEMINI_API_KEY == ""
     assert settings.LOCAL_EMBEDDING_MODEL_PATH == ""
+
+
+def test_source_import_settings_are_configurable(monkeypatch):
+    monkeypatch.setenv("SOURCE_LIBRARY_DIR", "E:/source")
+    monkeypatch.setenv("SOURCE_IMPORT_INTERVAL_MINUTES", "45")
+    monkeypatch.setenv("SOURCE_DOCUMENT_BATCH_LIMIT", "25")
+    monkeypatch.setenv("SOURCE_PDF_QUEUE_LIMIT", "7")
+    monkeypatch.setenv("BOOK_INTAKE_ENABLED", "false")
+    monkeypatch.setattr(utils, "_settings", None)
+
+    settings = utils.get_settings()
+
+    assert settings.SOURCE_LIBRARY_DIR == "E:/source"
+    assert settings.SOURCE_IMPORT_INTERVAL_MINUTES == 45
+    assert settings.SOURCE_DOCUMENT_BATCH_LIMIT == 25
+    assert settings.SOURCE_PDF_QUEUE_LIMIT == 7
+    assert settings.BOOK_INTAKE_ENABLED is False
+
+
+def test_negative_queue_limit_is_graceful(monkeypatch):
+    monkeypatch.setenv("SOURCE_PDF_QUEUE_LIMIT", "-1")
+    monkeypatch.setattr(utils, "_settings", None)
+    from pydantic import ValidationError
+    import pytest
+    # Pydantic int 字段不拒绝负数（int 没有 gt=0 约束），应静默通过并在 daemon 层 clamp 到 0。
+    # 我们只校验 Settings 不崩溃即可。
+    settings = utils.get_settings()
+    assert settings.SOURCE_PDF_QUEUE_LIMIT == -1
 
 
 def test_network_clients_validate_credentials_when_created(monkeypatch):

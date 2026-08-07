@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "literature-review": {
+      "type": "stdio",
+      "command": "C:\\Users\\admin\\literature-workflow\\mcp_server.cmd",
+      "args": []
+    }
+  }
+}

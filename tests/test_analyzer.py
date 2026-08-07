@@ -173,6 +173,27 @@ GB/T 1677—2008
         self.assertIn('source: "GB/T 1677-2008"', note)
         self.assertIn("**标准号**: GB/T 1677-2008", note)
 
+    def test_obsidian_note_keeps_notes_and_attachments_in_separate_roots(self):
+        vault = Path(self.test_dir) / "vault"
+        note_dir = vault / "文献笔记" / "B_操控"
+        attachments_root = vault / "附件" / "文献"
+        image = Path(self.test_dir) / "figure.png"
+        image.write_bytes(b"png")
+
+        note_path = generate_obsidian_note(
+            {"title": "测试文献", "language": "zh", "doc_type": "paper"},
+            {"language": "zh"},
+            [str(image)],
+            str(note_dir),
+            "c" * 64,
+            attachments_root=str(attachments_root),
+        )
+        note = Path(note_path).read_text(encoding="utf-8").replace("\\", "/")
+
+        self.assertEqual(Path(note_path).parent, note_dir)
+        self.assertTrue((attachments_root / ("c" * 64) / "figure.png").exists())
+        self.assertIn("../../附件/文献/" + "c" * 64 + "/figure.png", note)
+
     def test_batch_export_passes_mineru_markdown_to_type_detection(self):
         """批处理导出必须使用数据库里的原始 Markdown 做首次笔记判型。"""
         conn = sqlite3.connect(":memory:")
@@ -212,6 +233,36 @@ GB/T 1677—2008
         self.assertEqual(note_meta["doc_no"], "GB/T 1677-2008")
         status = conn.execute("SELECT status FROM papers").fetchone()[0]
         self.assertEqual(status, batch_pipeline.STATUS_EXPORTED)
+        conn.close()
+
+    def test_batch_export_uses_source_title_and_second_level_category(self):
+        conn = sqlite3.connect(":memory:")
+        ensure_papers_table(conn)
+        conn.execute(
+            """INSERT INTO papers
+               (id, title, pdf_path, language, mineru_md, images_dir, status, result_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            ("d" * 64, "hash__脏标题", "processed/hash__file.pdf", "zh", "正文", "",
+             batch_pipeline.STATUS_COMPLETED, "{}"),
+        )
+        conn.commit()
+        papers_root = Path(self.test_dir) / "文献笔记"
+
+        with (
+            patch.object(batch_pipeline, "get_import_metadata", return_value={
+                "source_title": "干净标题", "category": "C_创伤"
+            }),
+            patch.object(batch_pipeline, "generate_obsidian_note", return_value=str(papers_root / "C_创伤" / "干净标题.md")) as render,
+            patch.object(batch_pipeline, "export_to_excel"),
+            patch.object(batch_pipeline, "log_run_event"),
+            patch.object(batch_pipeline.settings, "OBSIDIAN_PAPERS_DIR", str(papers_root)),
+            patch.object(batch_pipeline.settings, "OBSIDIAN_ATTACHMENTS_DIR", str(Path(self.test_dir) / "附件" / "文献")),
+            patch.object(batch_pipeline.settings, "REVIEW_AUTO_INDEX", False),
+        ):
+            batch_pipeline._export_completed(conn.cursor(), conn)
+
+        self.assertEqual(render.call_args.args[0]["title"], "干净标题")
+        self.assertEqual(Path(render.call_args.args[3]), papers_root / "C_创伤")
         conn.close()
 
 
