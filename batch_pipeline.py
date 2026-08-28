@@ -3,23 +3,35 @@ import sys
 import glob
 import json
 import time
+import tempfile
 import sqlite3
 import shutil
 
-# 强制劫持 shutil.move 以兼容 Docker 挂载跨设备移动
-def _safe_move_hijack(src, dst, **kwargs):
-    import os, shutil as s
+# 记录本进程用 tempfile 创建的 Batch 临时 jsonl 路径，提交完成后统一清理
+_created_tmp_files = set()
+
+
+def _safe_move(src: str, dst: str) -> None:
+    """兼容 Docker 挂载跨设备移动的显式辅助函数（copy+remove）。
+
+    之所以不用 shutil.move 一步到位，是因为 Docker 挂载下源/目标可能在不同设备，
+    shutil.move 的 os.rename 会跨设备失败（EXDEV）。copy2 后再 remove 能绕开。
+
+    注意：绝不 monkeypatch shutil.move 全局——那会波及所有 import shutil 的模块
+    并让调用方失去"源不存在/system error"等异常语义。这里只在明确需要跨设备
+    移动的调用点显式调用。源不存在时不抛错（视为已移动完成），其余异常上抛。
+    """
     if not os.path.exists(src):
-        print(f"[Warning] shutil.move 源文件已不存在，跳过（可能是重复处理导致）: {src}", file=sys.stderr)
+        print(f"[Warning] 移动源文件已不存在，跳过（可能是重复处理导致）: {src}", file=sys.stderr)
         return
-    os.makedirs(os.path.dirname(dst) if os.path.dirname(dst) else '.', exist_ok=True)
-    s.copy2(src, dst)
+    parent = os.path.dirname(dst) if os.path.dirname(dst) else "."
+    os.makedirs(parent, exist_ok=True)
+    shutil.copy2(src, dst)
     try:
         os.remove(src)
-    except Exception as e:
+    except OSError as e:
         print(f"[Warning] 已复制到 {dst}，但删除源文件失败，可能导致重复残留: {src} ({e})", file=sys.stderr)
-import shutil
-shutil.move = _safe_move_hijack
+
 
 from datetime import datetime
 
@@ -66,6 +78,14 @@ def init_db() -> sqlite3.Connection:
     """
     os.makedirs(os.path.dirname(settings.DB_PATH), exist_ok=True)
     conn = sqlite3.connect(settings.DB_PATH)
+    # 多进程并发写：daemon/定时/cron/nightly_index/bookintake 都写同一库，
+    # 不加 busy_timeout 会直接抛 "database is locked"。与 bookintake 的 30s 口径一致。
+    conn.execute("PRAGMA busy_timeout=30000")
+    # WAL 显著提升并发读写的吞吐与锁宽容度（journal_mode 是持久库设置，成功则保留）
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.Error:
+        pass  # 个别环境（如某些网络盘）不支持 WAL，忽略即可
     ensure_papers_table(
         conn,
         on_upgrade=lambda col: console.print(f"[yellow]⚠️ 数据库结构升级：已添加 {col} 列。"),
@@ -165,7 +185,7 @@ def prepare_batch() -> dict:
                 # 将 PDF 移动到归档，防重复扫描
                 new_pdf_path = os.path.join(settings.PROCESSED_PDF_DIR, os.path.basename(pdf_path))
                 if os.path.exists(pdf_path):
-                    shutil.move(pdf_path, new_pdf_path)
+                    _safe_move(pdf_path, new_pdf_path)
                 c.execute("UPDATE papers SET pdf_path=? WHERE id=?", (new_pdf_path, doc_id))
                 conn.commit()
                 continue
@@ -201,7 +221,7 @@ def prepare_batch() -> dict:
                     if len(md_text.strip()) < MIN_MARKDOWN_CHARS:
                         err_msg = f"MinerU 解析出的正文只有 {len(md_text.strip())} 字符（阈值 {MIN_MARKDOWN_CHARS}），大概率是扫描件或纯图版 PDF"
                         console.print(f"[red]正文为空，跳过 {filename}: {err_msg}")
-                        shutil.move(pdf_path, os.path.join(settings.FAILED_PDF_DIR, filename))
+                        _safe_move(pdf_path, os.path.join(settings.FAILED_PDF_DIR, filename))
                         report["pdf_parsed_failed"] += 1
                         log_run_event(mode="batch", event="paper_parsed", title=title, doc_id=doc_id,
                                       status="failed", error=err_msg, extra={"type": "empty_markdown"})
@@ -219,7 +239,7 @@ def prepare_batch() -> dict:
 
                     # 提交前直接移动到归档路径，确保 DB 中的路径绝对不会挂空
                     new_pdf_path = os.path.join(settings.PROCESSED_PDF_DIR, filename)
-                    shutil.move(pdf_path, new_pdf_path)
+                    _safe_move(pdf_path, new_pdf_path)
 
                     c.execute(
                         """INSERT OR REPLACE INTO papers
@@ -258,7 +278,7 @@ def prepare_batch() -> dict:
                         log_run_event(mode="batch", event="paper_parsed", title=title, doc_id=doc_id, status="failed", error=f"解析临时失败: {e}", extra={"type": "transient"})
                     else:
                         console.print(f"[red]解析永久失败 {filename}: {e}")
-                        shutil.move(pdf_path, os.path.join(settings.FAILED_PDF_DIR, filename))
+                        _safe_move(pdf_path, os.path.join(settings.FAILED_PDF_DIR, filename))
                         report["pdf_parsed_failed"] += 1
                         log_run_event(mode="batch", event="paper_parsed", title=title, doc_id=doc_id, status="failed", error=f"解析永久失败: {e}", extra={"type": "permanent"})
 
@@ -328,10 +348,12 @@ def prepare_batch() -> dict:
 
 def _submit_deepseek_batch(requests: list, llm_router: LLMRouter, c, conn) -> tuple[int, int]:
     console.print(f"[green]提交 {len(requests)} 个任务到 DeepSeek Batch API...")
-    ds_file = "deepseek_batch.jsonl"
-    with open(ds_file, "w", encoding="utf-8") as f:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".jsonl", prefix="deepseek_batch_",
+                                     encoding="utf-8", delete=False) as _tf:
+        ds_file = _tf.name
         for r in requests:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            _tf.write(json.dumps(r, ensure_ascii=False) + "\n")
+    _created_tmp_files.add(ds_file)
             
     try:
         ds_client = llm_router.deepseek_client
@@ -450,10 +472,12 @@ def _submit_deepseek_batch(requests: list, llm_router: LLMRouter, c, conn) -> tu
 
 def _submit_gemini_batch(requests: list, llm_router: LLMRouter, c, conn) -> tuple[int, int]:
     console.print(f"[green]提交 {len(requests)} 个任务到 Gemini Batch API...")
-    gm_file = "gemini_batch.jsonl"
-    with open(gm_file, "w", encoding="utf-8") as f:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".jsonl", prefix="gemini_batch_",
+                                     encoding="utf-8", delete=False) as _tf:
+        gm_file = _tf.name
         for r in requests:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            _tf.write(json.dumps(r, ensure_ascii=False) + "\n")
+    _created_tmp_files.add(gm_file)
             
     try:
         gm_client = llm_router.gemini_client
@@ -539,7 +563,7 @@ def fetch_batch() -> dict:
                 err_str = str(e)
                 if "404" in err_str or "not found" in err_str.lower():
                     console.print(f"[yellow]批次 {job_id} 在云端已不可达（404），标记为 BATCH_FAILED 以触发自动重试。[/yellow]")
-                    _mark_batch_failed(job_id, f"Batch 404 不可达: {err_str}", c, conn)
+                    _mark_batch_failed(job_id, f"Batch 404 不可达: {err_str}", c, conn, provider=provider)
                     report["failed"] += 1
                 else:
                     console.print(f"[red]检查云端任务 {job_id} 时发生未知崩溃: {e}")
@@ -551,11 +575,12 @@ def fetch_batch() -> dict:
     return report
 
 
-def _mark_batch_failed(job_id: str, err_msg: str, c, conn) -> int:
+def _mark_batch_failed(job_id: str, err_msg: str, c, conn, provider: str = "deepseek") -> int:
     """把整个 Batch 涉及的论文标成 BATCH_FAILED 并闭环，返回受影响篇数。
 
     BATCH_FAILED 在下一轮阶段 1 的「自动拾起」名单里，所以标记之后这些论文会被
     重新提交 —— 这正是它跟「卡在 BATCH_SUBMITTED」的本质区别：前者能自愈，后者是死局。
+    provider 用于日志正确记录来源（deepseek / gemini）。
     """
     c.execute("SELECT id FROM papers WHERE batch_job_id=?", (job_id,))
     rows = c.fetchall()
@@ -563,7 +588,7 @@ def _mark_batch_failed(job_id: str, err_msg: str, c, conn) -> int:
         c.execute("UPDATE papers SET status=?, error_message=? WHERE id=?", (STATUS_BATCH_FAILED, err_msg, r[0]))
     conn.commit()
     log_run_event(mode="batch", event="batch_fetched", status="failed", error=err_msg,
-                  extra={"batch_id": job_id, "provider": "deepseek", "count": len(rows)})
+                  extra={"batch_id": job_id, "provider": provider, "count": len(rows)})
     return len(rows)
 
 
@@ -868,7 +893,6 @@ def _export_completed(c, conn) -> int:
 # ── 入口 ─────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    import sys
     if len(sys.argv) > 1 and sys.argv[1] == "check":
         fetch_batch()
     else:

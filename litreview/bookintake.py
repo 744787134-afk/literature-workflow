@@ -39,20 +39,23 @@ def split_pdf_if_needed(pdf_path: str, max_pages: int, workdir: str):
     """页数 > max_pages 时按每 max_pages 页切成多个子 PDF（写入 workdir，按页序）。
     返回 (子PDF路径列表, 总页数)。未超限时返回 ([原路径], 页数)。"""
     from pypdf import PdfReader, PdfWriter
-    reader = PdfReader(pdf_path)
-    n = len(reader.pages)
-    if n <= max_pages:
-        return [pdf_path], n
-    base = os.path.splitext(os.path.basename(pdf_path))[0]
-    parts = []
-    for start in range(0, n, max_pages):
-        writer = PdfWriter()
-        for p in range(start, min(start + max_pages, n)):
-            writer.add_page(reader.pages[p])
-        part_path = os.path.join(workdir, f"{base}_part{start // max_pages + 1}.pdf")
-        with open(part_path, "wb") as f:
-            writer.write(f)
-        parts.append(part_path)
+    # 用 with+文件对象让 pypdf 持的是受控句柄，函数返回后即释放——避免 Windows 上
+    # 源 PDF 被占用导致后续 shutil.move 归档失败（PermissionError）。
+    with open(pdf_path, "rb") as _pf:
+        reader = PdfReader(_pf)
+        n = len(reader.pages)
+        if n <= max_pages:
+            return [pdf_path], n
+        base = os.path.splitext(os.path.basename(pdf_path))[0]
+        parts = []
+        for start in range(0, n, max_pages):
+            writer = PdfWriter()
+            for p in range(start, min(start + max_pages, n)):
+                writer.add_page(reader.pages[p])
+            part_path = os.path.join(workdir, f"{base}_part{start // max_pages + 1}.pdf")
+            with open(part_path, "wb") as f:
+                writer.write(f)
+            parts.append(part_path)
     return parts, n
 
 
@@ -537,7 +540,8 @@ def _pdf_page_count(path: str):
     from pypdf import PdfReader
     from pypdf.errors import PdfReadError, FileNotDecryptedError
     try:
-        return len(PdfReader(path).pages), "ok", ""
+        with open(path, "rb") as _pf:
+            return len(PdfReader(_pf).pages), "ok", ""
     except FileNotDecryptedError as e:
         return None, "transient", f"PDF 已加密/有 DRM，需人工去壳: {e}"
     except PdfReadError as e:

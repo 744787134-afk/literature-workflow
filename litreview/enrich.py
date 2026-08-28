@@ -22,11 +22,30 @@ _ASSET_TYPES = ("image", "chart", "table")
 
 def _resolve_paper_dir(images_dir: str, db_path: str) -> str:
     """images_dir（DB 里的相对路径，如 ./mineru_output/X/images）→ 论文目录绝对路径。
-    容器内相对 cwd 即可解析；宿主机上退回到 DB 所在目录（数据根目录）拼接。"""
+    容器内相对 cwd 即可解析；宿主机上退回到 DB 所在目录（数据根目录）拼接。
+
+    防路径越界：规范化并约束解析结果必须落在数据根目录（DB 目录）内，杜绝
+    `../../etc` 这类含 `..` 的相对路径逃逸到数据根之外（哪怕是只读探测）。
+    """
     paper_dir = os.path.dirname(images_dir)
     if os.path.isdir(paper_dir):
-        return paper_dir
-    candidate = os.path.join(os.path.dirname(os.path.abspath(db_path)), paper_dir.lstrip("./"))
+        # 已是存在的绝对目录：也须落在数据根内才算合法
+        try:
+            root = os.path.abspath(os.path.dirname(os.path.abspath(db_path)))
+            if os.path.normpath(paper_dir) == root or os.path.commonpath(
+                    [os.path.normpath(os.path.abspath(paper_dir)), root]) == root:
+                return paper_dir
+        except ValueError:  # 不同驱动器就没有 commonpath，视为越界
+            return ""
+        return ""
+    base = os.path.abspath(os.path.dirname(os.path.abspath(db_path)))
+    candidate = os.path.normpath(os.path.join(base, paper_dir.lstrip("./")))
+    # 规范化后若已逃出数据根（含 .. 越界），拒绝
+    try:
+        if os.path.commonpath([candidate, base]) != base:
+            return ""
+    except ValueError:
+        return ""
     return candidate if os.path.isdir(candidate) else ""
 
 
