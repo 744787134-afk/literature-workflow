@@ -12,9 +12,10 @@ embedding_model 仍写同一个标识。验证脚本 /mnt/ripe/models/bench/vec_
 性能（Xeon E5-2678 v3，无 AVX-512/显卡）：冷启动约 195 秒，热态约 60 秒/千字 chunk。
 batch 从 1 加到 8 只快 9%，已贴着算力屋顶，别指望调批量能提速。
 """
+import sys
 import numpy as np
 
-_MAX_CHARS = 7000          # 与 embedder.Embedder 保持一致
+_MAX_CHARS = 7000  # 与 embedder.Embedder 保持一致
 
 
 class LocalEmbedder:
@@ -29,6 +30,7 @@ class LocalEmbedder:
         self.query_instruction = query_instruction
         self.device = device            # "auto" | "cuda" | "cpu"
         self._model = None
+        self._warn_callback = None      # 可选：零向量/异常告警回调（如打日志）
 
     @property
     def loaded(self) -> bool:
@@ -83,6 +85,15 @@ class LocalEmbedder:
             raise ValueError(f"本地嵌入维度 {mat.shape[1]} 小于配置的 EMBEDDING_DIM "
                              f"{self.dim}，无法补齐，请检查模型或配置。")
         norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        zero_rows = np.count_nonzero(norms == 0)
+        if zero_rows:
+            # 全零向量（模型退化/输入异常）会污染检索：与任何查询余弦都≈0，语义失真。
+            # 不静默放行——打明显告警 + 记入日志；由调用方决定整批失败还是跳过。
+            msg = (f"本地嵌入检测到 {zero_rows}/{len(texts)} 条全零向量"
+                   f"（模型退化或输入异常），这些向量与任意查询相似度≈0，不应入库。")
+            print(f"[WARN] {msg}", file=sys.stderr)
+            if self._warn_callback:
+                self._warn_callback(msg)
         norms[norms == 0] = 1.0
         if progress_cb:
             progress_cb(len(texts))

@@ -231,21 +231,27 @@ python review.py generate "主题" [--outline outline.json] [--dry-run] \
 - **输出格式**：标准论文式章节编号（`1 引言` → `2..N` 正文各章 → `N+1 结论与展望`），末尾 `参考文献` 不编号；不含摘要/关键字块。生成 Markdown（写入 Obsidian `reviews` 目录）的同时，用 pandoc 自动导出同名 `.docx`（导出前去掉 Obsidian wikilink 后缀，参考文献逐条独立成段），Word 导出失败不影响 markdown 主流程。参考文献按 GB/T 7714-2015 的**文献类型标识码**区分，8 种类型各走各的著录格式（见下文「文献类型」一节）。
 - 配置见 `.env.example` 的 litreview 段；依赖 `SILICONFLOW_API_KEY` / `SILICONFLOW_API_BASE`；Word 导出依赖系统装有 `pandoc`。
 
-### 📖 教材/书籍入库（轻量检索语料）
+### 📖 书籍资料流水线（独立向量库）
 
-教材、图书可作为**检索语料**加入文献库，供 `search` 与综述引用——但**不做 LLM 全文分析、不生成 Obsidian 笔记**（省钱），解析成文本入检索库、抽图入 `paper_assets`（综述可引用教材里的图）、并写一行 Excel。支持 **PDF**（走 MinerU）与 **EPUB**（走 pandoc，无需 MinerU），按扩展名自动分流：
+书籍资料（PDF/DOCX/MD/TXT）走独立流水线，与论文库分离。**PDF 用 MinerU v4 API 处理**（>200 页自动拆分为 180 页块），文本文件走三层提取。所有内容进入独立向量库 `books_tracking.db`，**MCP 检索时自动合并论文库+书籍库结果**。
 
 ```bash
-python review.py add-book 某教材.pdf            # 单本 PDF（放哪都行，直接给路径）
-python review.py add-book 某教材.epub           # 单本 EPUB
-python review.py add-book ./books/              # 批量（指定目录内所有 PDF/EPUB 混合）
-python review.py add-book                       # 不传路径：扫描默认书籍目录 BOOK_INPUT_DIR
-python review.py add-book 大部头.pdf --no-llm    # 元数据只本地解析，出版社/版次留空待手填
-python review.py index                          # 入库后建索引（与论文共用检索库）
-python review.py search "某概念" --corpus book   # 只在教材中检索（默认 all=全库混检）
+# 全量入库（断点续跑，已处理的不重复）
+python book_ingest.py \
+  --source "E:/obsidian知识库-书籍版2/02_原始资料" \
+  --source "E:/obsidian知识库-书籍版3/02_原始资料" \
+  --batch 30
+
+# MinerU API 队列（查看 PDF 处理进度）
+python mineru_queue.py stats
+python mineru_service_api.py          # 启动 API 常驻服务
 ```
 
-- **统一管理目录**：`BOOK_INPUT_DIR`（默认 `./input_books`）与 `MINERU_OUTPUT_DIR`平行——`add-book` 不传路径时默认扫描这里；解析结果落进 `BOOK_OUTPUT_DIR`（默认 `./book_output`，与 `MINERU_OUTPUT_DIR` 平行、不跟论文的解析结果混放），每本书按 `书名_doc_id前8位` 单独建一个子文件夹（拆分出的 PDF 分册、EPUB 抽出的图、full.md 等都在里面）。两个目录都可在 `.env` 里改。
+**输出**：`F:\个人知识库_书籍版\`（与论文库 `F:\个人知识库` 分开）。
+
+- **去重**：按 SHA-256 内容哈希去重（跨源目录）。
+- **恢复**：manifest 文件 `books_import_manifest.json` 记录已处理文件，中断后重跑自动续传。
+- **MCP 检索**：`search_literature` 自动同时查论文库+书籍库，用 `library_status()` 看双库统计。
 - **PDF 自动拆分**：书籍常超 MinerU 单任务页数上限，`add-book` 会用 `pypdf` 按 `BOOK_SPLIT_PAGES`（默认 180）把大 PDF 切成多份、逐份解析后拼回**同一 doc_id**（按整本 PDF 哈希，重复运行幂等）。
 - **EPUB 直接转换**：数字文本无需拆分/MinerU，`pandoc` 直接 epub→markdown 入库（`--extract-media` 抽图入 `paper_assets`）+ epub→docx 生成可读 Word（源文件同目录同名）。`--pages` 对 EPUB 无效。
 - **元数据**：PDF 书名取文件名；EPUB 优先读 OPF 的 `dc:title/creator/publisher/date/identifier`（读不到才回退文件名）。年份/ISBN 本地正则提取；作者/出版社/出版地/版次缺失时由**每本一次前置页 LLM 小调用**补齐（仅送封面/版权页附近 ~2500 字，几分钱级；`--no-llm` 可关，或本地元数据已齐全时自动跳过 LLM 调用）。

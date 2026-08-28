@@ -9,6 +9,11 @@
 *.db-wal
 *.db.bak.*
 pdf.tmp
+# 模型与二进制
+*.pt
+*.pth
+*.onnx
+*.bin
 # 环境/缓存
 .venv
 venv/

@@ -78,7 +78,12 @@ def _logged_tool():
 
 # ── 惰性全局单例（矩阵缓存跨调用复用） ─────────────────────────────────────────
 
-_state = {"client": None, "store": None, "embedder": None, "reranker": None}
+_state = {"client": None, "store": None, "book_store": None,
+           "embedder": None, "reranker": None}
+
+# ── 书籍独立向量库路径（与 papers 的 batch_tracking.db 并列）─────────────
+_BOOKS_DB = os.path.join(os.path.dirname(os.path.abspath(settings.DB_PATH)),
+                         "books_tracking.db")
 _jobs = {}          # job_id -> {status, log, output, error, ...}
 _jobs_lock = threading.Lock()
 
@@ -123,14 +128,22 @@ def _save_job(job_id: str) -> None:
         logger.warning(f"综述任务 {job_id} 持久化失败: {e}")
 
 
+# 内存/磁盘里最多保留的历史综述任务数（防止 _jobs 无限膨胀 + 磁盘堆积）
+_MAX_JOBS = 50
+
+
 def _load_jobs() -> None:
-    """启动时扫描目录，把历史任务恢复到 _jobs（供重启后 review_status 查询）。"""
+    """启动时扫描目录，把历史任务恢复到 _jobs（供重启后 review_status 查询）。
+
+    只加载最近 _MAX_JOBS 个任务，避免历史文件无限堆积拖慢启动。
+    """
     if not os.path.isdir(_jobs_dir):
         return
     with _jobs_lock:
-        for fn in sorted(os.listdir(_jobs_dir)):
-            if not fn.endswith(".json") or fn == "invalid.json":
-                continue
+        # 文件名是 job_id（YYYYMMDD_HHMMSS），字典序即时间序，取最近 _MAX_JOBS 个
+        files = sorted(fn for fn in os.listdir(_jobs_dir)
+                       if fn.endswith(".json") and fn != "invalid.json")[-_MAX_JOBS:]
+        for fn in files:
             jid = fn[:-5]
             try:
                 with open(os.path.join(_jobs_dir, fn), encoding="utf-8") as f:
@@ -155,6 +168,18 @@ def _store():
     return _state["store"]
 
 
+def _book_store():
+    """书籍独立向量库（books_tracking.db），与论文库共用同一嵌入空间。
+
+    只在库文件存在时才初始化，避免 MCP 报 no such table；
+    首次运行前需先执行 book_ingest.py 创建并入库。
+    """
+    if _state["book_store"] is None and os.path.exists(_BOOKS_DB):
+        from litreview.store import VectorStore
+        _state["book_store"] = VectorStore(_BOOKS_DB, settings.EMBEDDING_DIM)
+    return _state["book_store"]
+
+
 def _embedder():
     if _state["embedder"] is None:
         from litreview.embedder import Embedder
@@ -175,7 +200,7 @@ def _reranker():
 
 @_logged_tool()
 def library_status() -> str:
-    """查看本地文献库概况：文献数、向量索引状态、元数据提取状态。"""
+    """查看本地文献库概况：文献数、向量索引状态、元数据提取状态（含论文库和书籍库）。"""
     s = _store().stats()
     conn = _store()._conn()
     n_details = conn.execute("SELECT COUNT(*) FROM paper_details").fetchone()[0]
@@ -184,18 +209,27 @@ def library_status() -> str:
     counts = _store().doc_type_counts()
     breakdown = "、".join(f"{dt.label(k)} {v}" for k, v in
                           sorted(counts.items(), key=lambda kv: -kv[1]))
-    # 空库（刚装好、主管道还没跑过）时 breakdown 是空串、latest 是 None，
-    # 直接拼进去会印成「0 篇（；最近入库时间 None）」——首次安装第一眼就是这个，
-    # 容易被当成出错了。所以两项都按有无分别成句。
     if s["exported_docs"] == 0:
         head = "0 篇（库是空的，把 PDF 放进 input_pdfs 等待处理即可）"
     else:
         head = f"{s['exported_docs']} 篇（{breakdown}；最近入库时间 {latest}）"
-    return (f"文献库概况：\n"
-            f"- 已入库文献：{head}\n"
-            f"- 向量索引：{s['indexed_docs']} 篇 / {s['embedded_chunks']} 块"
-            f"（模型 {settings.EMBEDDING_MODEL}，待索引 {s['pending_docs']} 篇）\n"
-            f"- 结构化元数据：{n_details} 篇（DOI/中英标题/参考文献/图表）")
+    lines = ["文献库概况：",
+             f"- 已入库文献：{head}",
+             f"- 向量索引：{s['indexed_docs']} 篇 / {s['embedded_chunks']} 块"
+             f"（模型 {settings.EMBEDDING_MODEL}，待索引 {s['pending_docs']} 篇）",
+             f"- 结构化元数据：{n_details} 篇（DOI/中英标题/参考文献/图表）"]
+
+    # 书籍库（如果存在）
+    bs = _book_store()
+    if bs:
+        bs_stats = bs.stats()
+        lines.append(f"\n📚 书籍库：")
+        lines.append(f"- 已入库书籍：{bs_stats['indexed_docs']} 篇 / {bs_stats['embedded_chunks']} 块"
+                     f"（模型 {settings.EMBEDDING_MODEL}，待索引 {bs_stats['pending_docs']} 篇）")
+    else:
+        lines.append(f"\n📚 书籍库：未初始化（运行 book_ingest.py 后自动出现）")
+
+    return "\n".join(lines)
 
 
 @_logged_tool()
@@ -210,6 +244,7 @@ def search_literature(query: str, top_k: int = 8, corpus: str = "all") -> str:
                 standard(标准) / report(报告) / thesis(学位论文) / conf(会议论文) / web(网络资源)
     """
     store = _store()
+    book_store = _book_store()
     if corpus not in ("all",) + tuple(dt.all_types()):
         return (f"corpus 只能是 all 或 {' / '.join(dt.all_types())}，"
                 f"收到的是「{corpus}」。")
@@ -218,6 +253,17 @@ def search_literature(query: str, top_k: int = 8, corpus: str = "all") -> str:
     recall_k = settings.RERANK_CANDIDATES if rr else top_k
     results = store.search(qvec, top_k=recall_k, max_per_doc=settings.REVIEW_MAX_CHUNKS_PER_DOC,
                            doc_types=None if corpus == "all" else [corpus])
+    meta = store.get_paper_meta(list({r.doc_id for r in results}))
+
+    # 书籍库并入（同一嵌入空间，合并后重排）
+    if book_store:
+        book_results = book_store.search(qvec, top_k=recall_k,
+                                         max_per_doc=settings.REVIEW_MAX_CHUNKS_PER_DOC)
+        if book_results:
+            book_meta = book_store.get_paper_meta(list({r.doc_id for r in book_results}))
+            meta.update(book_meta)
+            results = results + book_results
+
     if not results:
         hint = "（索引可能为空）" if corpus == "all" else f"（已限定 corpus={corpus}，可换成 all 再试）"
         return f"未检索到结果{hint}。"
@@ -227,7 +273,7 @@ def search_literature(query: str, top_k: int = 8, corpus: str = "all") -> str:
         scores = [s for _i, s in ranked]
     else:
         results, scores = results[:top_k], [r.score for r in results[:top_k]]
-    meta = store.get_paper_meta(list({r.doc_id for r in results}))
+    meta.update(store.get_paper_meta(list({r.doc_id for r in results})))  # 重排后补漏
     out = [f"检索「{query}」命中 {len(results)} 个片段：\n"]
     for i, (r, sc) in enumerate(zip(results, scores), 1):
         m = meta.get(r.doc_id, {})
@@ -492,13 +538,23 @@ def start_review(topic: str, focus: str = "", words: int = 0,
         sections: 主体章节数（可选，0=模型自定 3-6 个）
         outline_json: 大纲 JSON（可选，格式同 generate_outline 的输出；提供则跳过大纲生成）
     """
-    job_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+    # 加微秒后缀防同秒多次 start_review 覆盖同一 job_id（纯数字+下划线，兼容 _job_file 校验）
+    job_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     running = [j for j in _jobs.values() if j["status"] == "running"]
     with _jobs_lock:
         _jobs[job_id] = {"status": "running", "topic": topic, "log": [],
                          "output": "", "docx": "", "error": "", "summary": "",
                          "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
         _save_job(job_id)  # 创建即落盘，重启后仍可查
+        # 条目上限：超过 _MAX_JOBS 时，淘汰最老的已完成任务（保留 running），防内存/磁盘无限膨胀
+        done_ids = sorted(jid for jid, j in _jobs.items() if j["status"] != "running")
+        while len(_jobs) > _MAX_JOBS and done_ids:
+            oldest = done_ids.pop(0)
+            _jobs.pop(oldest, None)
+            try:
+                os.remove(_job_file(oldest))
+            except OSError:
+                pass
     threading.Thread(target=_run_review_job, daemon=True,
                      args=(job_id, topic, focus, words, sections, outline_json)).start()
     note = f"（注意：当前已有 {len(running)} 个任务在跑，同时多跑会更慢更贵）" if running else ""

@@ -390,25 +390,38 @@ class VectorStore:
             out[doc_id] = meta
 
         # 文本资料（source_docs）补全：检索命中的 DOCX/MD/HTML 等不在 papers 表
-        if doc_ids:
-            marks = ",".join("?" * len(doc_ids))
-            c2 = self._conn().cursor()
-            rows2 = c2.execute(
-                f"""SELECT doc_id, title, category, source_rel, format
-                    FROM source_docs WHERE doc_id IN ({marks})""",
-                doc_ids,
-            ).fetchall()
-            c2.connection.close()
-            for (doc_id, title, category, source_rel, fmt) in rows2:
-                out[doc_id] = {
-                    "title": title, "language": "zh",
-                    "authors": "", "journal": "", "year": "", "tldr": "",
-                    "title_zh": title, "title_en": "", "doi": "", "keywords": "",
-                    "doc_type": "report", "publisher": "", "pub_place": "", "edition": "",
-                    "patent_no": "", "filing_date": "", "legal_status": "",
-                    "status_checked_at": "", "doc_no": "", "url": "", "effective_date": "",
-                    "source_rel": source_rel, "category": category, "format": fmt,
-                }
+        # doc_ids 为空时（综述大纲/生成全量取元数据）也要把 source_docs 全量并入——
+        # 否则正文检索引用到的 DOCX 文本资料在 format_reference 里拿不到 title，
+        # 会渲染成"未知文献"。5822 行的 source_docs 表很小，全量加载无压力。
+        rows2 = None
+        conn2 = self._conn()
+        try:
+            if doc_ids:
+                marks = ",".join("?" * len(doc_ids))
+                rows2 = conn2.execute(
+                    f"SELECT doc_id, title, category, source_rel, format "
+                    f"FROM source_docs WHERE doc_id IN ({marks})",
+                    doc_ids,
+                ).fetchall()
+            else:
+                rows2 = conn2.execute(
+                    "SELECT doc_id, title, category, source_rel, format FROM source_docs"
+                ).fetchall()
+        finally:
+            conn2.close()
+        for (doc_id, title, category, source_rel, fmt) in rows2 or []:
+            # 已从 papers 拿到元数据的强标题不被源文档名覆盖；仅补无元数据的条目
+            if doc_id in out and out[doc_id].get("title"):
+                continue
+            out[doc_id] = {
+                "title": title, "language": "zh",
+                "authors": "", "journal": "", "year": "", "tldr": "",
+                "title_zh": title, "title_en": "", "doi": "", "keywords": "",
+                "doc_type": "report", "publisher": "", "pub_place": "", "edition": "",
+                "patent_no": "", "filing_date": "", "legal_status": "",
+                "status_checked_at": "", "doc_no": "", "url": "", "effective_date": "",
+                "source_rel": source_rel, "category": category, "format": fmt,
+            }
         return out
 
     # ── 规范性文件（专利 / 标准）──────────────────────────────────────────

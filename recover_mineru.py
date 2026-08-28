@@ -3,16 +3,13 @@
 
 import os
 import sys
-import json
 import sqlite3
-import shutil
 from pathlib import Path
 
-# 配置路径
-BASE_DIR = "./data"
-DB_PATH = os.path.join(BASE_DIR, "batch_tracking.db")
-MINERU_OUT_DIR = os.path.join(BASE_DIR, "mineru_output")
-PROCESSED_PDF_DIR = os.path.join(BASE_DIR, "processed_pdfs")
+# 配置路径：全部从项目配置读取，避免连错 mock 库 (./data/batch_tracking.db) 而非线上库。
+# 历史版本硬编码 BASE_DIR="./data"，在非 data 目录运行时会对假数据库跑恢复流程。
+# 现用 get_settings() 取真实 DB_PATH / MINERU_OUTPUT_DIR / PROCESSED_PDF_DIR，
+# 仍允许用环境变量覆盖（便于测试指向临时库）。
 
 # 将当前工作目录添加到 sys.path 以便导入项目模块
 sys.path.append(os.path.abspath(os.path.dirname(__file__)))
@@ -21,6 +18,9 @@ from mineru_client import MinerUClient
 
 def recover_all():
     settings = get_settings()
+    DB_PATH = os.getenv("RECOVER_DB_PATH", settings.DB_PATH)
+    MINERU_OUT_DIR = os.getenv("RECOVER_MINERU_OUT", settings.MINERU_OUTPUT_DIR)
+    PROCESSED_PDF_DIR = os.getenv("RECOVER_PROCESSED", settings.PROCESSED_PDF_DIR)
     os.makedirs(MINERU_OUT_DIR, exist_ok=True)
     
     if not os.path.exists(DB_PATH):

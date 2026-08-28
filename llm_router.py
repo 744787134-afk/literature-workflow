@@ -1,10 +1,15 @@
 import json
 import os
+import sys
 
 from langdetect import detect, DetectorFactory
 from openai import OpenAI
-from google import genai
-from google.genai import types
+try:
+    from google import genai
+    from google.genai import types
+except ImportError:
+    genai = None  # type: ignore
+    types = None  # type: ignore
 from pydantic import BaseModel, Field
 from tenacity import retry, stop_after_attempt, wait_exponential
 
@@ -12,6 +17,15 @@ from utils import extract_key_sections
 
 # 固定随机种子，确保 langdetect 结果可重现
 DetectorFactory.seed = 0
+
+
+class _ParseRetryError(Exception):
+    """可重试的 JSON 解析错误。
+
+    LLM 偶发输出坏 JSON 时抛出，由上层 @retry 退避重试（重发请求拿新响应）；
+    若多次重试仍失败，@retry 的 reraise=True 会把最终异常向上抛，由调用方
+    （pipeline 的 except 分支）判为临时/永久失败——不会静默落脏数据。
+    """
 
 
 class PaperAnalysis(BaseModel):
@@ -101,7 +115,9 @@ class LLMRouter:
         """基于前 2000 字符检测语言，随机种子已固定，结果可重现。"""
         try:
             return detect(text[:2000])
-        except Exception:
+        except Exception as e:
+            # 兜底前记录，方便排查 langdetect 对特殊输入抛错，避免静默默认成 'en' 误导路由
+            print(f"[WARN] 语言检测失败，回退 'en': {e}", file=sys.stderr)
             return "en"
 
     def analyze_paper(self, markdown_text: str) -> dict:
@@ -114,7 +130,13 @@ class LLMRouter:
 
     @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10), reraise=True)
     def _call_deepseek(self, text: str) -> dict:
-        """调用 DeepSeek V3 (基于硅基流动或官方)。"""
+        """调用 DeepSeek V3 (基于硅基流动或官方)。
+
+        网络/API 异常（create 抛 RateLimitError 等）直接上抛 → @retry 重试。
+        JSON 解析失败：先抛 _ParseRetryError 触发退避重试（模型偶发输出坏 JSON，
+        重试一次常能恢复）；3 次仍失败才吞为 error dict——caller 的 `if "error" in
+        analysis` 分支会把它判为临时/永久失败，不会静默落脏数据。
+        """
         response = self.deepseek_client.chat.completions.create(
             model=self.deepseek_model,
             messages=[
@@ -126,8 +148,9 @@ class LLMRouter:
         )
         try:
             return json.loads(response.choices[0].message.content)
-        except Exception as e:
-            return {"error": str(e), "raw": response.choices[0].message.content}
+        except (json.JSONDecodeError, TypeError, ValueError) as e:
+            # 解析失败先抛可重试异常，退避后重试（模型偶发坏输出）；@retry 耗尽则 reraise，由 caller 兜底
+            raise _ParseRetryError(e) from e
 
     @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10), reraise=True)
     def _call_gemini(self, text: str) -> dict:
@@ -143,5 +166,6 @@ class LLMRouter:
         )
         try:
             return json.loads(response.text)
-        except Exception as e:
-            return {"error": str(e), "raw": response.text}
+        except (json.JSONDecodeError, TypeError, ValueError) as e:
+            # 解析失败先抛可重试异常，退避后重试（模型偶发坏输出）；@retry 耗尽则 reraise，由 caller 兜底
+            raise _ParseRetryError(e) from e

@@ -91,6 +91,70 @@ MCP 三客户端（Hermes / Codex / Cherry Studio）均配置完成并**端点�
 
 **测试套件 164 个用例全绿**（`pytest -q`）。
 
+## 四、代码审核与稳定性加固（2026-08-07）
+
+2026-08-07 对全部约 1.1 万行 Python 做了全量审核（亲自深审核心文件 + 并行子代理全覆盖 + pyflakes 静态分析），并修复高优先级问题。审核确认：**SQL 全部参数化无注入、API 密钥均从环境读取无硬编码无泄漏、`_job_file` 路径注入防护有效、PowerShell 子进程命令为静态字面量无注入面**。
+
+### 已修复的问题（按严重度）
+
+| 级别 | 文件 | 修复 |
+|---|---|---|
+| 🔴 P0 | `batch_pipeline.py` | 移除**全局 monkeypatch `shutil.move`**（曾污染所有 import 它的模块、源不存在静默吞错）。改为显式 `_safe_move()` 辅助函数仅在本文件跨设备移动点使用；`pipeline.py` 的归档回退逻辑因此恢复生效 |
+| 🔴 P0 | `llm_router.py` | 修复 `@retry` 死代码：JSON 解析失败不再静默返回 `{"error":...}`，改抛可重试的 `_ParseRetryError` 让 `@retry` 退避重试；网络/API 错误本就上抛给 retry。重试耗尽由 caller 兜底，不再静默落脏数据 |
+| 🟠 P1 | `recover_mineru.py` | 硬编码 `./data` mock 库路径 → 改用 `get_settings()` 真实 `DB_PATH`/`MINERU_OUTPUT_DIR`/`PROCESSED_PDF_DIR`（支持环境变量覆盖），不再连错 mock 库 |
+| 🟠 P1 | `pipeline.py` | 归档失败回退死代码——随 P0-1 移除 monkeypatch 一并解决（`shutil.move` 恢复原生抛异常语义） |
+| 🟠 P1 | `batch_pipeline.py` | `init_db` 加 `PRAGMA busy_timeout=30000` + `WAL`，消除多进程并发写 `database is locked` |
+
+修复后 `pytest -q`：**164 全绿，无回归**。
+
+### 2026-08-07 二次加固：P2/P3 批量修复
+
+| 级别 | 文件 | 修复 |
+|---|---|---|
+| 🟠 P2 | `batch_pipeline.py` | Batch 临时 jsonl 由固定文件名 `deepseek_batch.jsonl` → `tempfile.NamedTemporaryFile` 唯一路径，消除并发进程写同一文件的冲突 |
+| 🟠 P2 | `litreview/bookintake.py` | `PdfReader` 改为 `with open(...) as _pf` 受控句柄，避免 Windows 源 PDF 句柄占用导致归档 move 失败（`split_pdf_if_needed` + `_pdf_page_count`） |
+| 🟠 P2 | `litreview/local_embedder.py` | 零向量不再静默放行：检测到全零向量（模型退化）打 `[WARN]` + 可选回调，由调用方决定，防污染检索 |
+| 🟠 P2 | `mcp_server.py` | `_jobs` 上限 `_MAX_JOBS=50`（`_load_jobs` 只加载最近 50 个 + `start_review` 淘汰最老已完成任务）；`job_id` 加微秒后缀 `_%f` 防同秒多次 `start_review` 覆盖 |
+| 🟠 P2 | `litreview/enrich.py` | `_resolve_paper_dir` 规范化 + `os.path.commonpath` 约束解析结果必须在数据根目录内，杜绝 `../` 越界逃逸 |
+| 🟡 P3 | `batch_pipeline.py` | `_mark_batch_failed` 加 `provider` 参数，日志正确记录 deepseek/siliconflow/gemini 来源；清除 `__main__` 重复 `import sys` |
+| 🟡 P3 | `llm_router.py` | `detect_language` 吞异常时记录 `[WARN]`（回退 'en' 前留痕） |
+| 🟡 P3 | `recover_mineru.py` | 清掉硬编码移入函数后剩余的未使用 import（json/shutil）、冗余 `BASE_DIR` |
+
+### 2026-08-09：MinerU API 全量 PDF 处理 + 持续入库
+
+- **PDF 处理**：用 MinerU v4 API（已有 key）替代本地 magic-pdf。>200 页自动拆分（180 页/块 → 合并），≤200 页直接上传。~2 分钟/PDF。
+- **进度**（截至 08-09）：完成 1,275/3,155 PDF（40%），186K 页，8,320 万汉字。预计 2-3 天完成全量。
+- **向量入库**：文本文件 1,149 已全部嵌入 `books_tracking.db`（+ `batch_tracking.db` 论文库）。PDF 待 API 完成后 `book_ingest.py` 自动读取 MinerU 输出入向量。
+- **新增脚本**：
+  - `mineru_service_api.py`：API 常驻服务（拆分+合并）
+  - `mineru_queue.py`：SQLite 持久化队列（扫描/统计/重试）
+  - `mineru_service.py`：本地 magic-pdf 常驻服务（CPU 模式，已验证可用）
+  - `mineru_service_gpu.py`：GPU 启动器（独立 CUDA 12.8 venv at `obsidian知识库-书籍版3/tools/mineru-cuda`，torch 2.11.0+cu128，因 sm_120 内核兼容问题暂不可用）
+- **MCP 双库检索**：`mcp_server.py` 支持论文库+书籍库，`search_literature` 自动合并查询。
+- **164 测试全绿**。本地备份 `F:\文献工作流备份_20260808_books`。
+
+### 2026-08-08：自动备份到 G盘(T3)
+- **目标**：项目两个输出目录增量备份到 `G:\文献工作流_备份\`（G盘卷标 T3，1.9T）。
+  - `F:\个人知识库` → `G:\文献工作流_备份\个人知识库`（375M：笔记/综述/附件/原始文档）
+  - `F:\literature-workflow-data`（关键数据）→ `G:\文献工作流_备份\literature-data`（2.6G：batch_tracking.db 数据库+manifest+history+word_exports+processed_pdfs+reviews_jobs；**跳过** mineru_output 中间产物）
+- **三层机制**：
+  1. 开机自启 `AutoBackup_literature.cmd`（启动文件夹，每次开机增量同步）
+  2. Hermes cron `3554e3d5e568` 每日 03:00 自动备份
+  3. 手动 `python auto_backup.py`（随时）
+- **脚本**：`auto_backup.py`（robocopy 增量 + shutil 文件复制），`daily_backup_literature.py`（cron wrapper），日志 `backup.log`。
+- **注意**：`batch_tracking.db` 用 `shutil.copy2` 全量复制（1.1G），其余增量；daemon 运行期间复制 SQLite 可能有 WAL/一致性小节，但 backup API 更佳（可优化）。
+
+### 2026-08-07 三次修复：综述参考文献"未知文献"问题
+- **症状**：综述文末参考文献大量显示为 `作者不详. 未知文献[J]`（实测 0920 版 34 条里 22 条）。
+- **根因**：`litreview/store.py` 的 `get_paper_meta()` **无参数**（综述大纲/生成全量取元数据）时不同步 `source_docs` 表（DOCX/MD/HTML 文本资料的元数据），导致综述正文检索引用到这些 DOCX 时，`format_reference` 拿不到 title → 渲染成"未知文献"。
+- **修复**：`get_paper_meta()` 无参时也全量并入 `source_docs`（5822 行很小，无压力），并入时用 `try/finally` 关闭连接（否则 Windows 临时库文件被锁、测试清理报 PermissionError）。已从 papers 拿到的强标题不被源文档名覆盖。
+- **验证**：重渲染 34 条参考文献 **0 条**仍为"未知文献"，全部拿到真实标题（如「你是20年被驯化成奴隶20260217」）；这 22 篇 DOCX 类型正确标为 `[R]`（report）而非错误的 `[J]`。`pytest -q` **164 全绿**。
+
+### 已知未修复（低危，留待后续）
+- `cli.py` / `litreview/stages.py` / `litreview/store.py` 顶层有少量未使用 import（pyflakes 报告，无害，不影响运行）
+- `batch_pipeline.py` Batch 结果逐行解析硬编码结构（紧耦合，功能正常）
+
+
 类型重扫已于 2026-08-04 对生产库执行完毕（迁移前热备份 `batch_tracking.db.bak.20260804-145343`），把 15 篇此前被当成论文的国标/行标归位。⚠️ 立项时按初版正则估的是 8 篇，实际 15 篇——差的 7 篇全被 MinerU 的 `<sup>` 标签和造字乱码挡住了，正则校准后才现形。同日还删掉了一份重复文献：`cffb6ff4`（原生解析）与 `aa1548c8`（OCR 版）是同一份 GB 38400-2019，源文件哈希不同所以入库查重没拦住；删的是 OCR 版——两版限量值一致，但 OCR 版把限值渲染成 LaTeX 的 `$\leqslant 10$ mg/kg`，会实打实拉低「≤10 mg/kg」这类查询的命中率，且丢了一张图。删除前数据库和 Excel 都留了备份。剩下的 14 篇标准和 2 篇专利的状态目前都是"未核实"，待人工查证后用 `standards --set` / `patents --set` 录入。部署也已去宿主机化——同一份 compose 靠一个 `.env` 就能在开发机、云服务器、别人的电脑上跑，并已在阿里云实机验证过一轮。
 
 还欠着的：

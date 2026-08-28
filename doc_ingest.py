@@ -158,11 +158,18 @@ def _write_manifest(path: Path, manifest: dict) -> None:
         raise last_err or RuntimeError(f"无法写入 manifest: {path}")
 
 
+# 必须排除的目录名：MinerU 解析中间产物目录，误导入会导致大量 title='full' 垃圾 doc
+_EXCLUDE_DIR_PARTS = {"mineru_output", "literature-workflow-data", "_Mineru副本"}
+
+
 def scan_text_docs(source_root: Path) -> list:
-    """递归扫描所有文本资料文件（只读）。"""
+    """递归扫描所有文本资料文件（只读），排除 MinerU 输出目录。"""
     out = []
     for p in source_root.rglob("*"):
         if not p.is_file():
+            continue
+        # 跳过 MinerU 中间产物目录（full.md/docx/html、ocr/*.md 等，内容已在书籍库）
+        if any(part in _EXCLUDE_DIR_PARTS for part in p.parts):
             continue
         ext = p.suffix.lower()
         if ext in TEXT_EXTS:
@@ -191,8 +198,8 @@ def sync_docs(source_root: Path, vault_root: Path, data_root: Path,
         out_root.mkdir(parents=True, exist_ok=True)
 
     EMB_BATCH = max(8, min(getattr(settings, "EMBEDDING_BATCH_SIZE", 64), 64))
-    csize = getattr(settings, "BOOK_CHUNK_SIZE", 1500)
-    coverlap = getattr(settings, "BOOK_CHUNK_OVERLAP", 200)
+    csize = getattr(settings, "BOOK_CHUNK_SIZE", 1200)
+    coverlap = getattr(settings, "BOOK_CHUNK_OVERLAP", 150)
 
     embedder = None
     store = None
